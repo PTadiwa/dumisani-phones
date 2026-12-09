@@ -305,4 +305,37 @@ test('administrator sign-up, invitation and recovery workflow', async (t) => {
     const team = await owner.call('/api/admin/team');
     assert.equal(team.status, 401);
   });
+
+  await t.test('guards administrator endpoints consistently for anonymous callers', async () => {
+    const anon = makeClient();
+
+    /* Protected administrator resources answer 401 whatever the HTTP method, so an
+       anonymous caller never learns which routes or methods exist. */
+    const invitations = await anon.call('/api/admin/invitations');
+    assert.equal(invitations.status, 401);
+    assert.match(invitations.data.error, /sign in/i);
+
+    const invitePost = await anon.call('/api/admin/invitations', {
+      method: 'POST',
+      body: { email: 'intruder@example.com' },
+    });
+    assert.equal(invitePost.status, 401);
+
+    const team = await anon.call('/api/admin/team');
+    assert.equal(team.status, 401);
+
+    /* Write-only authentication endpoints refuse any non-POST method. */
+    const registerGet = await anon.call('/api/admin/register');
+    assert.equal(registerGet.status, 403);
+    const loginGet = await anon.call('/api/admin/login');
+    assert.equal(loginGet.status, 403);
+    const forgotGet = await anon.call('/api/admin/forgot-password');
+    assert.equal(forgotGet.status, 403);
+
+    /* The public status endpoint stays reachable and reports an anonymous session. */
+    const status = await anon.call('/api/admin/status');
+    assert.equal(status.status, 200);
+    assert.equal(status.data.authenticated, false);
+    assert.equal(status.data.registration.open, false);
+  });
 });
