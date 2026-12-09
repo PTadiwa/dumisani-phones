@@ -274,6 +274,50 @@ export function createApp() {
     return undefined;
   };
 
+  /*
+   * Administrator API gate.
+   *
+   * The dashboard's public authentication endpoints stay reachable without a session.
+   * Every other /admin path answers 401 for an unauthenticated caller whatever the HTTP
+   * method, so a probe cannot map which administrator routes or methods exist.
+   * Endpoints that only accept POST answer 403 to any other method instead of looking
+   * like a readable resource.
+   */
+  const ADMIN_PUBLIC_PATHS = new Set([
+    '/status',
+    '/setup',
+    '/register',
+    '/login',
+    '/logout',
+    '/forgot-password',
+    '/reset-password',
+  ]);
+  const ADMIN_POST_ONLY_PATHS = new Set([
+    '/setup',
+    '/register',
+    '/login',
+    '/logout',
+    '/forgot-password',
+    '/reset-password',
+  ]);
+
+  api.use('/admin', (req, res, next) => {
+    const path = req.path.replace(/\/+$/, '') || '/';
+    if (req.method !== 'POST' && ADMIN_POST_ONLY_PATHS.has(path)) {
+      res.status(403).json({ error: 'This administrator endpoint only accepts POST requests.' });
+      return;
+    }
+    if (ADMIN_PUBLIC_PATHS.has(path)) {
+      next();
+      return;
+    }
+    if (!auth.currentAdmin(req)) {
+      res.status(401).json({ error: 'Please sign in to the administrator dashboard.' });
+      return;
+    }
+    next();
+  });
+
   /* ---------------- public ---------------- */
 
   api.get('/health', (req, res) => {
