@@ -38,6 +38,8 @@ function defaultState() {
     seq: {},
     admins: [],
     sessions: [],
+    invitations: [],
+    resetRequests: [],
     products: [],
     enquiries: [],
     sales: [],
@@ -82,7 +84,7 @@ export function getState() {
   } else {
     state = base;
   }
-  for (const key of ['admins', 'sessions', 'products', 'enquiries', 'sales']) {
+  for (const key of ['admins', 'sessions', 'invitations', 'resetRequests', 'products', 'enquiries', 'sales']) {
     if (!Array.isArray(state[key])) state[key] = [];
   }
   if (!state.images || typeof state.images !== 'object') state.images = {};

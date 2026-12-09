@@ -396,10 +396,37 @@ export function createApp() {
   api.get('/admin/status', (req, res) => {
     const state = getState();
     const ctx = auth.currentAdmin(req);
+    const inviteToken = String(req.query?.invite || '');
+    const resetToken = String(req.query?.reset || '');
+    const invitation = inviteToken ? auth.findInvitationByToken(inviteToken) : null;
+    const resetRequest = resetToken ? auth.findResetRequestByToken(resetToken) : null;
     res.json({
       needsSetup: state.admins.length === 0,
       authenticated: Boolean(ctx),
       admin: auth.publicAdmin(ctx?.admin),
+      registration: {
+        open: state.admins.length === 0,
+        mode: state.admins.length === 0 ? 'first-admin' : 'invitation',
+        activeInvitations: state.invitations.filter(
+          (i) => !i.acceptedAt && !i.revokedAt && new Date(i.expiresAt).getTime() > Date.now(),
+        ).length,
+      },
+      invitation: invitation
+        ? {
+            email: invitation.email,
+            name: invitation.name,
+            invitedBy: invitation.createdByName,
+            expiresAt: invitation.expiresAt,
+            problem: auth.invitationProblem(invitation),
+          }
+        : null,
+      resetRequest: resetRequest
+        ? {
+            email: resetRequest.email,
+            name: resetRequest.name,
+            problem: auth.resetRequestProblem(resetRequest),
+          }
+        : null,
     });
   });
 
@@ -422,6 +449,103 @@ export function createApp() {
     const { token } = auth.createSession(admin.id, req);
     res.setHeader('Set-Cookie', auth.sessionCookie(token, { secure: auth.isSecureRequest(req) }));
     res.status(201).json({ admin: auth.publicAdmin(admin) });
+  });
+
+  /*
+   * Administrator registration.
+   * The first account bootstraps the showroom as its owner. After that, sign-up is
+   * closed to the public and only a valid one-time invitation link can add an
+   * administrator. Customers never reach this path.
+   */
+  api.post('/admin/register', (req, res) => {
+    const state = getState();
+    const limit = auth.rateLimit(`register:${req.ip}`, 12, 15 * 60 * 1000);
+    if (!limit.allowed) {
+      res.status(429).json({ error: 'Too many registration attempts. Please wait a few minutes.' });
+      return;
+    }
+
+    const body = req.body || {};
+    const firstAdmin = state.admins.length === 0;
+    let invitation = null;
+
+    if (!firstAdmin) {
+      invitation = auth.findInvitationByToken(body.token);
+      const inviteIssue = auth.invitationProblem(invitation);
+      if (inviteIssue) {
+        res.status(403).json({
+          error: inviteIssue,
+          code: 'invitation_required',
+          registrationOpen: false,
+        });
+        return;
+      }
+      if (auth.normalizeEmail(body.email) !== invitation.email) {
+        res.status(403).json({
+          error: `This invitation was issued to ${invitation.email}. Use that email address, or ask an administrator for a new invitation.`,
+          fields: { email: `Use the invited address ${invitation.email}.` },
+        });
+        return;
+      }
+    }
+
+    const nameIssue = auth.nameProblem(body.name);
+    if (nameIssue) {
+      res.status(422).json({ error: nameIssue, fields: { name: nameIssue } });
+      return;
+    }
+    const emailIssue = auth.emailProblem(body.email);
+    if (emailIssue) {
+      res.status(422).json({ error: emailIssue, fields: { email: emailIssue } });
+      return;
+    }
+    const phoneIssue = auth.phoneProblem(body.phone);
+    if (phoneIssue) {
+      res.status(422).json({ error: phoneIssue, fields: { phone: phoneIssue } });
+      return;
+    }
+    const passwordIssue = auth.passwordProblem(body.password);
+    if (passwordIssue) {
+      res.status(422).json({ error: passwordIssue, fields: { password: passwordIssue } });
+      return;
+    }
+    if (body.confirmPassword !== undefined && body.confirmPassword !== body.password) {
+      res.status(422).json({
+        error: 'The two passwords do not match.',
+        fields: { confirmPassword: 'The two passwords do not match.' },
+      });
+      return;
+    }
+
+    let admin;
+    try {
+      admin = auth.createAdmin({
+        email: body.email,
+        password: body.password,
+        name: body.name,
+        phone: body.phone,
+        role: firstAdmin ? 'owner' : invitation.role || 'admin',
+        invitedBy: firstAdmin ? null : invitation.createdBy,
+      });
+    } catch (err) {
+      res.status(err.status || 400).json({ error: err.message, fields: err.details?.fields || null });
+      return;
+    }
+
+    if (invitation) {
+      invitation.acceptedAt = nowIso();
+      invitation.acceptedByAdminId = admin.id;
+      persist();
+    }
+
+    const { token } = auth.createSession(admin.id, req);
+    res.setHeader('Set-Cookie', auth.sessionCookie(token, { secure: auth.isSecureRequest(req) }));
+    res.status(201).json({
+      admin: auth.publicAdmin(admin),
+      message: firstAdmin
+        ? 'Administrator account created. Welcome to your dashboard.'
+        : 'Administrator account created from your invitation. Welcome to the team.',
+    });
   });
 
   api.post('/admin/login', (req, res) => {
@@ -453,19 +577,167 @@ export function createApp() {
   });
 
   api.post('/admin/password', requireAdmin, csrfGuard, (req, res) => {
-    const { currentPassword, newPassword } = req.body || {};
+    const { currentPassword, newPassword, confirmPassword } = req.body || {};
     if (!auth.verifyPassword(currentPassword, req.admin.passwordHash)) {
       res.status(403).json({ error: 'Your current password is not correct.' });
       return;
     }
     const problem = auth.passwordProblem(newPassword);
     if (problem) {
-      res.status(422).json({ error: problem });
+      res.status(422).json({ error: problem, fields: { newPassword: problem } });
+      return;
+    }
+    if (confirmPassword !== undefined && confirmPassword !== newPassword) {
+      res.status(422).json({ error: 'The two passwords do not match.', fields: { confirmPassword: 'The two passwords do not match.' } });
       return;
     }
     req.admin.passwordHash = auth.hashPassword(newPassword);
-    persist();
+    /* every other session for this account is signed out */
+    auth.invalidateSessions(req.admin.id);
+    const { token } = auth.createSession(req.admin.id, req);
+    res.setHeader('Set-Cookie', auth.sessionCookie(token, { secure: auth.isSecureRequest(req) }));
     res.json({ ok: true, message: 'Your password has been updated.' });
+  });
+
+  /* ---- administrator access: invitations and password reset approvals ---- */
+
+  api.get('/admin/team', requireAdmin, (req, res) => {
+    const state = getState();
+    res.json({
+      administrators: state.admins.map(auth.publicAdmin),
+      invitations: state.invitations.slice(0, 40).map(auth.publicInvitation),
+      resetRequests: state.resetRequests.slice(0, 40).map(auth.publicResetRequest),
+      me: auth.publicAdmin(req.admin),
+    });
+  });
+
+  api.post('/admin/invitations', requireAdmin, csrfGuard, (req, res) => {
+    const limit = auth.rateLimit(`invite:${req.admin.id}`, 30, 60 * 60 * 1000);
+    if (!limit.allowed) {
+      res.status(429).json({ error: 'Too many invitations created. Please try again later.' });
+      return;
+    }
+    try {
+      const { invitation, token } = auth.createInvitation({
+        email: req.body?.email,
+        name: req.body?.name,
+        createdBy: req.admin,
+      });
+      res.status(201).json({
+        invitation: auth.publicInvitation(invitation),
+        token,
+        link: `/admin?invite=${token}`,
+        message: `Invitation created for ${invitation.email}. Share the link privately — it expires in 72 hours.`,
+      });
+    } catch (err) {
+      res.status(err.status || 400).json({ error: err.message, fields: err.details?.fields || null });
+    }
+  });
+
+  api.post('/admin/invitations/:id/revoke', requireAdmin, csrfGuard, (req, res) => {
+    const state = getState();
+    const invitation = state.invitations.find((i) => i.id === req.params.id);
+    if (!invitation) {
+      res.status(404).json({ error: 'That invitation no longer exists.' });
+      return;
+    }
+    if (invitation.acceptedAt) {
+      res.status(409).json({ error: 'That invitation has already been accepted.' });
+      return;
+    }
+    invitation.revokedAt = nowIso();
+    persist();
+    res.json({ invitation: auth.publicInvitation(invitation), message: 'Invitation cancelled.' });
+  });
+
+  api.post('/admin/reset-requests/:id/approve', requireAdmin, csrfGuard, (req, res) => {
+    const state = getState();
+    const request = state.resetRequests.find((r) => r.id === req.params.id);
+    if (!request) {
+      res.status(404).json({ error: 'That reset request no longer exists.' });
+      return;
+    }
+    if (request.status === 'used') {
+      res.status(409).json({ error: 'That reset link has already been used.' });
+      return;
+    }
+    const token = auth.approveResetRequest(request, req.admin);
+    res.json({
+      request: auth.publicResetRequest(request),
+      token,
+      link: `/admin?reset=${token}`,
+      message: 'Reset link created. Send it privately to the administrator — it expires in 2 hours.',
+    });
+  });
+
+  api.post('/admin/reset-requests/:id/dismiss', requireAdmin, csrfGuard, (req, res) => {
+    const state = getState();
+    const request = state.resetRequests.find((r) => r.id === req.params.id);
+    if (!request) {
+      res.status(404).json({ error: 'That reset request no longer exists.' });
+      return;
+    }
+    request.status = 'used';
+    request.usedAt = nowIso();
+    request.tokenHash = null;
+    persist();
+    res.json({ request: auth.publicResetRequest(request), message: 'Reset request closed.' });
+  });
+
+  /* ---- public password recovery ---- */
+
+  api.post('/admin/forgot-password', (req, res) => {
+    const limit = auth.rateLimit(`forgot:${req.ip}`, 8, 15 * 60 * 1000);
+    if (!limit.allowed) {
+      res.status(429).json({ error: 'Too many reset requests. Please wait a few minutes.' });
+      return;
+    }
+    const admin = auth.findAdminByEmail(req.body?.email);
+    if (admin) auth.createResetRequest(admin);
+    /* the same answer either way, so the form cannot be used to discover accounts */
+    res.status(202).json({
+      message:
+        'If that email belongs to an administrator, the request is now waiting for approval in the dashboard. An existing administrator must approve it and send you the reset link.',
+    });
+  });
+
+  api.post('/admin/reset-password', (req, res) => {
+    const limit = auth.rateLimit(`reset:${req.ip}`, 12, 15 * 60 * 1000);
+    if (!limit.allowed) {
+      res.status(429).json({ error: 'Too many attempts. Please wait a few minutes.' });
+      return;
+    }
+    const state = getState();
+    const request = auth.findResetRequestByToken(req.body?.token);
+    const issue = auth.resetRequestProblem(request);
+    if (issue) {
+      res.status(403).json({ error: issue });
+      return;
+    }
+    const passwordIssue = auth.passwordProblem(req.body?.password);
+    if (passwordIssue) {
+      res.status(422).json({ error: passwordIssue, fields: { password: passwordIssue } });
+      return;
+    }
+    if (req.body?.confirmPassword !== undefined && req.body.confirmPassword !== req.body.password) {
+      res.status(422).json({
+        error: 'The two passwords do not match.',
+        fields: { confirmPassword: 'The two passwords do not match.' },
+      });
+      return;
+    }
+    const admin = state.admins.find((a) => a.id === request.adminId);
+    if (!admin) {
+      res.status(404).json({ error: 'That administrator account no longer exists.' });
+      return;
+    }
+    admin.passwordHash = auth.hashPassword(req.body.password);
+    request.status = 'used';
+    request.usedAt = nowIso();
+    request.tokenHash = null;
+    auth.invalidateSessions(admin.id);
+    persist();
+    res.json({ ok: true, message: 'Your password has been reset. Sign in with your new password.' });
   });
 
   /* ---------------- admin catalogue ---------------- */
