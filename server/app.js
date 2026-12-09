@@ -157,6 +157,14 @@ function resolveImages(entries) {
   for (const entry of entries) {
     if (!entry) continue;
     if (typeof entry === 'string') {
+      if (entry.startsWith('data:')) {
+        const buffer = decodeDataUrl(entry);
+        if (!buffer) {
+          throw httpError(400, 'One of the photos could not be read. Please choose it again.');
+        }
+        ids.push(saveImage(buffer).id);
+        continue;
+      }
       ids.push(entry);
       continue;
     }

@@ -165,7 +165,10 @@ test('showroom workflow: setup, publish phone, image, enquiry, sale, settings', 
     assert.equal(list.json.total, 1);
     const phone = list.json.products[0];
     assert.equal(phone.name, 'iPhone 15 Pro Max');
-    assert.equal(phone.price, 1099, 'offer price is the effective price');
+    assert.equal(phone.price, 1180, 'the normal price stays listed');
+    assert.equal(phone.effectivePrice, 1099, 'the offer price is what customers pay');
+    assert.equal(phone.offerPrice, 1099);
+    assert.equal(phone.isOffer, true);
     assert.equal(phone.availability, 'available');
     assert.equal(phone.brand, 'iphone');
 
