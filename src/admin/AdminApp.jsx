@@ -10,6 +10,7 @@ import Enquiries from './Enquiries.jsx';
 import Sales from './Sales.jsx';
 import Offers from './Offers.jsx';
 import AdminSettings from './AdminSettings.jsx';
+import Team from './Team.jsx';
 import './admin.css';
 
 const NAV = [
@@ -21,17 +22,23 @@ const NAV = [
   { to: '/admin/sales', label: 'Sales records', icon: '₣' },
   { to: '/admin/offers', label: 'Special offers', icon: '★' },
   { to: '/admin/settings', label: 'Website settings', icon: '⚙' },
+  { to: '/admin/team', label: 'Team & access', icon: '⚿' },
 ];
 
 export default function AdminApp() {
-  const [state, setState] = useState({ loading: true, needsSetup: false, admin: null });
+  const [state, setState] = useState({ loading: true, needsSetup: false, admin: null, registration: null });
   const [menuOpen, setMenuOpen] = useState(false);
   const location = useLocation();
 
   const load = useCallback(async () => {
     try {
       const data = await api('/admin/status');
-      setState({ loading: false, needsSetup: Boolean(data.needsSetup), admin: data.admin || null });
+      setState({
+        loading: false,
+        needsSetup: Boolean(data.needsSetup),
+        admin: data.admin || null,
+        registration: data.registration || null,
+      });
     } catch {
       setState({ loading: false, needsSetup: false, admin: null });
     }
@@ -51,7 +58,7 @@ export default function AdminApp() {
     } catch {
       /* the session is cleared locally regardless */
     }
-    setState({ loading: false, needsSetup: false, admin: null });
+    setState({ loading: false, needsSetup: false, admin: null, registration: null });
   };
 
   if (state.loading) {
@@ -64,7 +71,7 @@ export default function AdminApp() {
   }
 
   if (!state.admin) {
-    return <AdminLogin needsSetup={state.needsSetup} onAuthenticated={load} />;
+    return <AdminLogin needsSetup={state.needsSetup} registration={state.registration} onAuthenticated={load} />;
   }
 
   return (
@@ -147,6 +154,7 @@ export default function AdminApp() {
             <Route path="sales" element={<Sales />} />
             <Route path="offers" element={<Offers />} />
             <Route path="settings" element={<AdminSettings admin={state.admin} />} />
+            <Route path="team" element={<Team />} />
             <Route path="*" element={<Navigate to="/admin" replace />} />
           </Routes>
         </main>
